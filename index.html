@@ -1,0 +1,12 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign in</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head><body>
+<main class="card" id="auth">
+<h1 id="title">Welcome back</h1><p class="sub" id="sub">Sign in to continue</p>
+<form id="form" novalidate>
+<label>Email<input id="email" type="email" autocomplete="username" maxlength="254" required></label>
+<label>Password<input id="pw" type="password" autocomplete="current-password" maxlength="128" required></label>
+<div class="meter" id="meter" hidden><i id="bar"></i></div>
+<button id="go" type="submit">Sign in</button><p class="msg" id="msg" role="alert"></p></form>
+<p class="switch"><span id="swt">No account?</span> <button class="link" id="swb" type="button">Create one</button></p></main>
+<main class="card" id="home" hidden><h1>You’re in</h1><p class="sub" id="who"></p><button id="out" type="button">Sign out</button></main>
+</body></html>
