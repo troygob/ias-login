@@ -11,7 +11,7 @@ DB = os.environ.get("DB_PATH", str(BASE / "auth.db"))
 PORT = int(os.environ.get("PORT", 8000))
 BIND = os.environ.get("BIND", "127.0.0.1")
 SECURE = os.environ.get("COOKIE_SECURE") == "1"          # set to 1 behind HTTPS
-ORIGINS = [o for o in os.environ.get("ALLOWED_ORIGINS", f"http://127.0.0.1:{PORT},http://localhost:{PORT}").split(",") if o]
+ORIGINS = [o.strip().rstrip("/") for o in os.environ.get("ALLOWED_ORIGINS", f"http://127.0.0.1:{PORT},http://localhost:{PORT}").split(",") if o.strip()]
 HOSTS = {urlparse(o).netloc for o in ORIGINS}
 BEHIND_PROXY = os.environ.get("BEHIND_PROXY") == "1"
 IDLE, ABSOLUTE, MAX_FAILS, LOCK = 1800, 43200, 5, 900     # seconds
@@ -44,10 +44,16 @@ def weak(pw, email):
     local = email.split("@")[0]
     if pw.lower() in COMMON or (len(local) >= 4 and local in pw.lower()): return "Password is too easy to guess."
 
-def norm(e):
+def norm(e, kind=None):
+    """Accepts an email or a username. kind='email'|'username' forces one type (used at signup)."""
     if not isinstance(e, str): return None
     e = e.strip().lower()
-    return e if len(e) <= 254 and re.fullmatch(r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}", e) else None
+    if len(e) > 254: return None
+    is_email = bool(re.fullmatch(r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}", e))
+    is_user = bool(re.fullmatch(r"[a-z0-9_.\-]{3,32}", e))  # no "@", so it can never collide with an email
+    if kind == "email": return e if is_email else None
+    if kind == "username": return e if is_user else None
+    return e if is_email or is_user else None
 
 # ---------- Storage (parameterised queries only -> no SQL injection) ----------
 def conn():
@@ -96,6 +102,9 @@ GENERIC = "Invalid credentials, or too many attempts. Try again later."
 class H(BaseHTTPRequestHandler):
     server_version, sys_version, timeout = "srv", "", 10
     def log_message(self, *a): pass
+    def handle(self):
+        try: super().handle()
+        except (ConnectionError, TimeoutError): pass
     def send(self, code, obj=None, raw=None, ctype="application/json", cookie=None):
         b = raw if raw is not None else json.dumps(obj).encode()
         self.send_response(code); self.send_header("Content-Type", ctype + "; charset=utf-8")
@@ -150,8 +159,10 @@ class H(BaseHTTPRequestHandler):
         p, db, now = urlparse(self.path).path, conn(), int(time.time())
         try:
             if p == "/api/register":
-                email, pw = norm(d.get("email")), d.get("password")
-                if not email or not isinstance(pw, str): return self.send(400, {"error": "Enter a valid email and password."})
+                kind = d.get("type")
+                email, pw = (norm(d.get("email"), kind) if kind in ("email", "username") else None), d.get("password")
+                if not email or not isinstance(pw, str):
+                    return self.send(400, {"error": "Enter a valid email, or a username of 3-32 letters, numbers, . _ -"})
                 m = weak(pw, email)
                 if m: return self.send(400, {"error": m})
                 try:
