@@ -1,0 +1,10 @@
+# Frontend on Netlify, Python backend on any Python host (Render, Fly.io, Railway...).
+# Proxying keeps everything same-origin, so SameSite=Strict cookies + strict CSP keep working.
+[build]
+  publish = "public"
+
+[[redirects]]
+  from = "/api/*"
+  to = "https://YOUR-BACKEND-HOST/api/:splat"
+  status = 200
+  force = true
