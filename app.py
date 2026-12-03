@@ -1,5 +1,5 @@
 """Secure login backend. Python stdlib only (no dependencies). Run: python app.py"""
-import os, re, json, hmac, hashlib, secrets, sqlite3, time, threading
+import os, re, json, random, hmac, hashlib, secrets, sqlite3, time, threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlparse
@@ -65,6 +65,12 @@ with conn() as c:
         fails INTEGER NOT NULL DEFAULT 0, locked INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         csrf TEXT NOT NULL, created INTEGER NOT NULL, last INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS devices(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token TEXT UNIQUE NOT NULL, name TEXT, created INTEGER, last INTEGER);
+    CREATE TABLE IF NOT EXISTS enroll(code TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, exp INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS challenges(id TEXT PRIMARY KEY, pid TEXT UNIQUE NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        num TEXT NOT NULL, opts TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL, ip TEXT);
+    CREATE TABLE IF NOT EXISTS recovery(user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, hash TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts INTEGER, event TEXT, ip TEXT, detail TEXT, prev TEXT, hash TEXT);
     """)
 
@@ -80,6 +86,14 @@ def audit(db, event, ip, email=""):
         db.commit()
 
 # ---------- Availability: rate limiting, body caps, timeouts ----------
+CH_TTL = 90                      # seconds a login approval request stays valid
+ALPHA = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no look-alike characters
+def hh(x): return hmac.new(PEPPER, x.encode(), hashlib.sha256).hexdigest()   # keyed hash for tokens and codes
+def bump(db, uid, now):          # count a failed attempt, lock the account after MAX_FAILS
+    f = db.execute("SELECT fails FROM users WHERE id=?", (uid,)).fetchone()[0] + 1
+    lock = now + LOCK if f >= MAX_FAILS else 0
+    db.execute("UPDATE users SET fails=?,locked=? WHERE id=?", (0 if lock else f, lock, uid)); db.commit()
+
 HITS = {}
 def limited(ip, key, limit, window):
     now = time.time(); q = [t for t in HITS.get((ip, key), []) if now - t < window]
@@ -90,13 +104,16 @@ def limited(ip, key, limit, window):
     return hit
 
 HEADERS = {
-    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; manifest-src 'self'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
     "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Resource-Policy": "same-origin",
     "Permissions-Policy": "geolocation=(), camera=(), microphone=()", "Cache-Control": "no-store",
 }
 if SECURE: HEADERS["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains; preload"
-STATIC = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"), "/app.js": ("app.js", "text/javascript")}
+STATIC = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"), "/app.js": ("app.js", "text/javascript"),
+          "/phone/": ("../phone/index.html", "text/html"), "/phone/style.css": ("../phone/style.css", "text/css"),
+          "/phone/app.js": ("../phone/app.js", "text/javascript"), "/phone/icon.svg": ("../phone/icon.svg", "image/svg+xml"),
+          "/phone/manifest.webmanifest": ("../phone/manifest.webmanifest", "application/manifest+json")}
 GENERIC = "Invalid credentials, or too many attempts. Try again later."
 
 class H(BaseHTTPRequestHandler):
@@ -112,10 +129,10 @@ class H(BaseHTTPRequestHandler):
         for k, v in HEADERS.items(): self.send_header(k, v)
         if cookie: self.send_header("Set-Cookie", cookie)
         self.end_headers(); self.wfile.write(b)
-    def pre(self, post):
+    def pre(self, post, key="auth", lim=30):
         ip = self.client_address[0]
         if not BEHIND_PROXY and self.headers.get("Host") not in HOSTS: self.send(400, {"error": "Bad host"}); return None
-        if limited(ip, "all", 120, 60) or (post and limited(ip, "auth", 10, 60)):
+        if limited(ip, "all", 600, 60) or (post and limited(ip, key, lim, 60)):
             self.send(429, {"error": "Too many requests."}); return None
         if post and self.headers.get("Origin") not in ORIGINS: self.send(403, {"error": "Forbidden"}); return None
         return ip
@@ -131,13 +148,46 @@ class H(BaseHTTPRequestHandler):
             k, _, v = part.strip().partition("=")
             if k == COOKIE and v:
                 now = int(time.time())
-                r = db.execute("SELECT s.id,s.csrf,u.email,s.created,s.last FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=?",
+                r = db.execute("SELECT s.id,s.csrf,u.email,s.created,s.last,s.user_id FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=?",
                                (hashlib.sha256(v.encode()).hexdigest(),)).fetchone()
                 if r and now - r[4] < IDLE and now - r[3] < ABSOLUTE:
                     db.execute("UPDATE sessions SET last=? WHERE id=?", (now, r[0])); db.commit(); return r
                 if r: db.execute("DELETE FROM sessions WHERE id=?", (r[0],)); db.commit()
         return None
     def cookie(self, v, age): return f"{COOKIE}={v}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}" + ("; Secure" if SECURE else "")
+
+    def start_session(self, db, uid, email, ip):
+        now = int(time.time())
+        db.execute("UPDATE users SET fails=0,locked=0 WHERE id=?", (uid,))
+        db.execute("DELETE FROM sessions WHERE created<? OR last<?", (now - ABSOLUTE, now - IDLE))
+        sid, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)  # fresh session id on every login (anti-fixation)
+        db.execute("INSERT INTO sessions VALUES(?,?,?,?,?)", (hashlib.sha256(sid.encode()).hexdigest(), uid, csrf, now, now)); db.commit()
+        audit(db, "login_ok", ip, email)
+        return self.send(200, {"ok": True, "csrf": csrf}, cookie=self.cookie(sid, ABSOLUTE))
+    def challenge(self, db, uid, email, ip, now):
+        db.execute("DELETE FROM challenges WHERE created<?", (now - 600,))
+        db.execute("DELETE FROM challenges WHERE user_id=? AND status='pending'", (uid,))   # one pending request at a time
+        cid, pid, opts = secrets.token_urlsafe(32), secrets.token_urlsafe(12), []
+        while len(opts) < 3:
+            x = str(secrets.randbelow(90) + 10)
+            if x not in opts: opts.append(x)
+        num = opts[0]; random.SystemRandom().shuffle(opts)
+        db.execute("INSERT INTO challenges VALUES(?,?,?,?,?,?,?,?)", (hh(cid), pid, uid, num, json.dumps(opts), "pending", now, ip)); db.commit()
+        audit(db, "mfa_challenge", ip, email)
+        return self.send(200, {"mfa": True, "challenge": cid, "number": num})
+    def ch(self, db, cid):
+        if not isinstance(cid, str) or len(cid) > 100: return None
+        return db.execute("SELECT c.id,c.user_id,c.status,c.created,u.email,u.locked FROM challenges c JOIN users u ON u.id=c.user_id WHERE c.id=?", (hh(cid),)).fetchone()
+    def dev(self, db):   # phone authenticates with its device token (Authorization: Bearer ...)
+        a = self.headers.get("Authorization", "")
+        if not a.startswith("Bearer ") or len(a) > 200: return None
+        r = db.execute("SELECT d.id,d.user_id,u.email FROM devices d JOIN users u ON u.id=d.user_id WHERE d.token=?", (hh(a[7:]),)).fetchone()
+        if r: db.execute("UPDATE devices SET last=? WHERE id=?", (int(time.time()), r[0])); db.commit()
+        return r
+    def auth(self, db):  # logged-in browser session + CSRF token
+        s = self.session(db)
+        if s and hmac.compare_digest(s[1], self.headers.get("X-CSRF-Token", "")): return s
+        self.send(401, {"error": "Not authenticated"})
 
     def do_GET(self):
         if not self.pre(False): return
@@ -146,13 +196,23 @@ class H(BaseHTTPRequestHandler):
             f, t = STATIC[p]; return self.send(200, raw=(PUB / f).read_bytes(), ctype=t)
         if p == "/api/me":
             db = conn()
-            try: s = self.session(db)
+            try:
+                s = self.session(db)
+                n = db.execute("SELECT COUNT(*) FROM devices WHERE user_id=?", (s[5],)).fetchone()[0] if s else 0
             finally: db.close()
-            return self.send(200, {"email": s[2], "csrf": s[1]}) if s else self.send(401, {"error": "Not authenticated"})
+            return self.send(200, {"email": s[2], "csrf": s[1], "devices": n}) if s else self.send(401, {"error": "Not authenticated"})
+        if p == "/api/device/pending":
+            db = conn()
+            try:
+                dv, now = self.dev(db), int(time.time())
+                if not dv: return self.send(401, {"error": "Unauthorized"})
+                rows = db.execute("SELECT pid,opts,created FROM challenges WHERE user_id=? AND status='pending' AND created>?", (dv[1], now - CH_TTL)).fetchall()
+                return self.send(200, {"user": dv[2], "requests": [{"pid": r[0], "options": json.loads(r[1])} for r in rows]})
+            finally: db.close()
         self.send(404, {"error": "Not found"})
 
     def do_POST(self):
-        ip = self.pre(True)
+        ip = self.pre(True, "poll", 300) if urlparse(self.path).path in ("/api/login/poll", "/api/device/respond") else self.pre(True)
         if not ip: return
         d = self.body()
         if d is None: return self.send(400, {"error": "Bad request"})
@@ -181,17 +241,71 @@ class H(BaseHTTPRequestHandler):
                         f = u[2] + 1; lock = now + LOCK if f >= MAX_FAILS else 0
                         db.execute("UPDATE users SET fails=?,locked=? WHERE id=?", (0 if lock else f, lock, u[0])); db.commit()
                     audit(db, "login_fail", ip, email); return self.send(401, {"error": GENERIC})
-                db.execute("UPDATE users SET fails=0,locked=0 WHERE id=?", (u[0],))
-                db.execute("DELETE FROM sessions WHERE created<? OR last<?", (now - ABSOLUTE, now - IDLE))
-                sid, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)  # fresh session id on every login (anti-fixation)
-                db.execute("INSERT INTO sessions VALUES(?,?,?,?,?)", (hashlib.sha256(sid.encode()).hexdigest(), u[0], csrf, now, now)); db.commit()
-                audit(db, "login_ok", ip, email)
-                return self.send(200, {"ok": True, "csrf": csrf}, cookie=self.cookie(sid, ABSOLUTE))
+                if db.execute("SELECT 1 FROM devices WHERE user_id=? LIMIT 1", (u[0],)).fetchone():
+                    return self.challenge(db, u[0], email, ip, now)   # password OK -> second step required
+                return self.start_session(db, u[0], email, ip)
             if p == "/api/logout":
                 s = self.session(db)
                 if s and hmac.compare_digest(s[1], self.headers.get("X-CSRF-Token", "")):
                     db.execute("DELETE FROM sessions WHERE id=?", (s[0],)); db.commit(); audit(db, "logout", ip, s[2])
                 return self.send(200, {"ok": True}, cookie=self.cookie("", 0))
+            if p == "/api/login/poll":
+                r = self.ch(db, d.get("challenge"))
+                if not r or now - r[3] > CH_TTL:
+                    if r: db.execute("DELETE FROM challenges WHERE id=?", (r[0],)); db.commit()
+                    return self.send(200, {"status": "expired"})
+                if r[2] == "pending": return self.send(200, {"status": "pending"})
+                db.execute("DELETE FROM challenges WHERE id=?", (r[0],)); db.commit()   # one-time use
+                if r[2] == "approved" and r[5] <= now: return self.start_session(db, r[1], r[4], ip)
+                return self.send(200, {"status": "denied"})
+            if p == "/api/login/recover":
+                r, code = self.ch(db, d.get("challenge")), d.get("code")
+                if not r or r[2] != "pending" or r[5] > now or now - r[3] > CH_TTL or not isinstance(code, str): return self.send(401, {"error": GENERIC})
+                if db.execute("UPDATE recovery SET used=1 WHERE user_id=? AND hash=? AND used=0", (r[1], hh(re.sub(r"[^A-Z0-9]", "", code.upper())))).rowcount:
+                    db.execute("DELETE FROM challenges WHERE id=?", (r[0],)); db.commit(); audit(db, "recovery_used", ip, r[4])
+                    return self.start_session(db, r[1], r[4], ip)
+                bump(db, r[1], now); audit(db, "recovery_fail", ip, r[4]); return self.send(401, {"error": GENERIC})
+            if p == "/api/device/respond":
+                dv = self.dev(db)
+                if not dv: return self.send(401, {"error": "Unauthorized"})
+                r = db.execute("SELECT id,num,created FROM challenges WHERE pid=? AND user_id=? AND status='pending'", (str(d.get("pid"))[:40], dv[1])).fetchone()
+                if not r or now - r[2] > CH_TTL: return self.send(410, {"error": "Request expired."})
+                if d.get("approve") is True and d.get("choice") == r[1]: st = "approved"
+                else:
+                    st = "denied"
+                    if d.get("approve") is True: bump(db, dv[1], now)   # picked the wrong number
+                db.execute("UPDATE challenges SET status=? WHERE id=?", (st, r[0])); db.commit(); audit(db, "mfa_" + st, ip, dv[2])
+                return self.send(200, {"status": st})
+            if p == "/api/device/enroll":
+                code = hh(re.sub(r"[^A-Z0-9]", "", str(d.get("code", "")).upper()))
+                r = db.execute("SELECT user_id FROM enroll WHERE code=? AND exp>?", (code, now)).fetchone()
+                if not r: audit(db, "enroll_fail", ip); return self.send(401, {"error": "Invalid or expired code."})
+                tok = secrets.token_urlsafe(32)
+                db.execute("DELETE FROM enroll WHERE code=?", (code,))
+                db.execute("INSERT INTO devices(user_id,token,name,created,last) VALUES(?,?,?,?,?)", (r[0], hh(tok), str(d.get("name") or "Phone")[:40], now, now)); db.commit()
+                audit(db, "device_enrolled", ip); return self.send(200, {"token": tok})
+            if p == "/api/device/unlink":
+                dv = self.dev(db)
+                if dv: db.execute("DELETE FROM devices WHERE id=?", (dv[0],)); db.commit(); audit(db, "device_unlinked", ip, dv[2])
+                return self.send(200, {"ok": True})
+            if p in ("/api/2fa/code", "/api/2fa/recovery", "/api/2fa/disable"):
+                s = self.auth(db)
+                if not s: return
+                if p == "/api/2fa/code":
+                    code = "".join(secrets.choice(ALPHA) for _ in range(8))
+                    db.execute("DELETE FROM enroll WHERE exp<? OR user_id=?", (now, s[5]))
+                    db.execute("INSERT INTO enroll VALUES(?,?,?)", (hh(code), s[5], now + 300)); db.commit()
+                    return self.send(200, {"code": code[:4] + "-" + code[4:]})
+                if p == "/api/2fa/recovery":
+                    codes = ["".join(secrets.choice(ALPHA) for _ in range(10)) for _ in range(8)]
+                    db.execute("DELETE FROM recovery WHERE user_id=?", (s[5],))
+                    db.executemany("INSERT INTO recovery VALUES(?,?,0)", [(s[5], hh(c)) for c in codes]); db.commit()
+                    audit(db, "recovery_regen", ip, s[2]); return self.send(200, {"codes": [c[:5] + "-" + c[5:] for c in codes]})
+                pw, u = d.get("password"), db.execute("SELECT pw FROM users WHERE id=?", (s[5],)).fetchone()
+                if not isinstance(pw, str) or len(pw) > 128 or not verify(pw, u[0]):
+                    bump(db, s[5], now); audit(db, "2fa_disable_fail", ip, s[2]); return self.send(401, {"error": "Wrong password."})
+                for t in ("devices", "recovery", "enroll", "challenges"): db.execute(f"DELETE FROM {t} WHERE user_id=?", (s[5],))
+                db.commit(); audit(db, "2fa_disabled", ip, s[2]); return self.send(200, {"ok": True})
             self.send(404, {"error": "Not found"})
         finally: db.close()
     do_PUT = do_DELETE = do_PATCH = lambda self: self.send(405, {"error": "Method not allowed"})
