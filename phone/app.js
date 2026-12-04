@@ -25,7 +25,7 @@ function render(list) {
   const box = $("#reqs"); box.replaceChildren(); $("#idle").hidden = list.length > 0;
   for (const q of list) {
     const c = document.createElement("div"); c.className = "req";
-    const h = document.createElement("h2"); h.textContent = "Sign-in request";
+    const h = document.createElement("h2"); h.textContent = q.kind === "reset" ? "Password reset request" : "Sign-in request";
     const p = document.createElement("p"); p.className = "sub";
     p.textContent = "Tap the number shown on your login screen. If you didn’t try to sign in, tap Deny.";
     const row = document.createElement("div"); row.className = "opts";
