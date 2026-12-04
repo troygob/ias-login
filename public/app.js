@@ -9,7 +9,7 @@ async function api(path, method = "GET", body) {
   } catch { return { ok: false, d: { error: "Network error." } }; }
 }
 function say(t, ok) { const m = $("#msg"); m.textContent = t || ""; m.className = "msg" + (ok ? " ok" : ""); }
-function show(id) { for (const x of ["auth", "mfa", "home"]) $("#" + x).hidden = x !== id; }
+function show(id) { for (const x of ["auth", "mfa", "home", "reset"]) $("#" + x).hidden = x !== id; }
 function refresh() {
   const reg = mode === "register", i = $("#email");
   $("#idl").textContent = !reg ? "Email or username" : kind === "email" ? "Email" : "Username";
@@ -27,7 +27,7 @@ function setMode(m) {
   $("#swt").textContent = reg ? "Have an account?" : "No account?";
   $("#swb").textContent = reg ? "Sign in" : "Create one";
   $("#pw").autocomplete = reg ? "new-password" : "current-password";
-  $("#meter").hidden = !reg; $("#seg").hidden = !reg; refresh(); say("");
+  $("#meter").hidden = !reg; $("#seg").hidden = !reg; $("#fgtp").hidden = reg; refresh(); say("");
 }
 $("#swb").onclick = () => setMode(mode === "login" ? "register" : "login");
 $("#pw").oninput = e => {
@@ -98,3 +98,37 @@ $("#form").onsubmit = async e => {
   csrf = d.csrf; home($("#email").value.trim().toLowerCase());
 };
 (async () => { const { ok, d } = await api("me"); if (ok) { csrf = d.csrf; home(d.email); } })();
+
+// ----- forgot password -----
+let rtok = "", rchal = "";
+function rmsg(t, ok) { const m = $("#rmsg"); m.textContent = t || ""; m.className = "msg" + (ok ? " ok" : ""); }
+function rshow(step) { $("#r1").hidden = step !== 1; $("#rwait").hidden = step !== 2; $("#r2").hidden = step !== 3; }
+function rstop() { stop(); rchal = ""; }
+$("#fgt").onclick = () => { show("reset"); rshow(1); $("#rclab").hidden = true; $("#rrc").textContent = "Use a recovery code"; rmsg("Enter your email or username, then verify it’s you.", true); };
+$("#rback").onclick = () => { rstop(); rtok = ""; show("auth"); setMode("login"); };
+$("#rph").onclick = async () => {
+  const { ok, d } = await api("reset/phone", "POST", { email: $("#rid").value });
+  if (!ok) return rmsg(d.error || "Failed.");
+  rchal = d.challenge; $("#rnum").textContent = d.number; rshow(2); rmsg("Waiting for approval on your phone…", true);
+  timer = setInterval(async () => {
+    if (busy || !rchal) return; busy = true;
+    const { d: x } = await api("reset/poll", "POST", { challenge: rchal }); busy = false;
+    if (x.token) { rstop(); rtok = x.token; rshow(3); rmsg("Approved. Choose a new password.", true); }
+    else if (x.status === "expired" || x.status === "denied") {
+      rstop(); rshow(1); rmsg(x.status === "denied" ? "Denied on your phone." : "No approval received. If this account has a linked phone, try again or use a recovery code.");
+    }
+  }, 2000);
+};
+$("#rrc").onclick = async () => {
+  if ($("#rclab").hidden) { $("#rclab").hidden = false; $("#rrc").textContent = "Verify code"; return; }
+  const { ok, d } = await api("reset/recover", "POST", { email: $("#rid").value, code: $("#rcd").value });
+  $("#rcd").value = "";
+  if (ok && d.token) { rtok = d.token; rshow(3); rmsg("Code accepted. Choose a new password.", true); } else rmsg(d.error || "Failed.");
+};
+$("#r2").onsubmit = async e => {
+  e.preventDefault();
+  const { ok, d } = await api("reset/finish", "POST", { token: rtok, password: $("#rnp").value });
+  $("#rnp").value = "";
+  if (!ok) return rmsg(d.error || "Failed.");
+  rtok = ""; show("auth"); setMode("login"); say("Password updated. Sign in with your new password.", true);
+};
