@@ -8,7 +8,17 @@
 <label>Password<input id="pw" type="password" autocomplete="current-password" maxlength="128" required></label>
 <div class="meter" id="meter" hidden><i id="bar"></i></div>
 <button id="go" type="submit">Sign in</button><p class="msg" id="msg" role="alert"></p></form>
+<p class="switch" id="fgtp"><button class="link" id="fgt" type="button">Forgot password?</button></p>
 <p class="switch"><span id="swt">No account?</span> <button class="link" id="swb" type="button">Create one</button></p></main>
+<main class="card" id="reset" hidden><h1>Reset password</h1>
+<p class="msg ok" id="rmsg" role="status">Enter your email or username, then verify it’s you.</p>
+<form id="r1" novalidate><label>Email or username<input id="rid" autocomplete="username" maxlength="254"></label>
+<label id="rclab" hidden>Recovery code<input id="rcd" autocomplete="off" maxlength="16"></label>
+<button class="ghost" id="rph" type="button">Approve on my phone</button>
+<button id="rrc" type="button">Use a recovery code</button></form>
+<div id="rwait" hidden><p class="sub">Tap this number on your phone</p><div class="num" id="rnum"></div></div>
+<form id="r2" hidden><label>New password<input id="rnp" type="password" autocomplete="new-password" maxlength="128"></label><button type="submit">Set new password</button></form>
+<p class="switch"><button class="link" id="rback" type="button">Back to sign in</button></p></main>
 <main class="card" id="mfa" hidden><h1>Approve on your phone</h1><p class="sub">Open your authenticator and tap this number</p>
 <div class="num" id="num"></div><p class="msg ok" id="mmsg" role="status"></p>
 <form id="rform" hidden><label>Recovery code<input id="rcode" autocomplete="off" maxlength="16"></label><button type="submit">Verify</button></form>
